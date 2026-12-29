@@ -1,19 +1,21 @@
 {
   "name": "@qyron/crypto",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.21.0",
   "description": "QYRON post-quantum cryptography: ML-DSA-44 (FIPS 204) keys and signatures, withdrawal and Treasury+ authorization encoding, encrypted key backup, EVM verifier key-blob preparation. Experimental, unaudited.",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./passport": "./src/passport/index.ts"
   },
   "sideEffects": false,
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "vectors": "sh scripts/fetch-acvp-vectors.sh",
-    "fixtures": "tsx scripts/gen-fixtures.ts && tsx scripts/gen-vault-fixtures.ts && tsx scripts/gen-treasury-fixtures.ts",
+    "fixtures": "tsx scripts/gen-fixtures.ts && tsx scripts/gen-vault-fixtures.ts && tsx scripts/gen-treasury-fixtures.ts && tsx scripts/gen-passport-fixtures.ts",
+    "passport:verify": "tsx scripts/passport-verify.ts",
     "bench": "tsx scripts/bench.ts"
   },
   "dependencies": {
