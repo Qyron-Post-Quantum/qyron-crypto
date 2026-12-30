@@ -133,9 +133,9 @@ def decode(rec):
     return x
 
 
-E, RN, UW, UF, RO, EI, ET, FR, RV, RR, RC, RX = range(1, 13)
+E, RN, UW, UF, RO, EI, ET, FR, RV, RR, RC, RX, PA = range(1, 14)
 NAMES = ["", "ENROLL", "RENEW", "UPDATE_WALLET", "UNFREEZE", "ROTATE", "ENDORSE_INTENT", "ENDORSED_TRANSFER", "FREEZE", "REVOKE"]
-NAMES += ["RESET_REQUEST", "RESET_CANCEL", "RESET_CONTEST"]
+NAMES += ["RESET_REQUEST", "RESET_CANCEL", "RESET_CONTEST", "PAYMENT"]
 
 
 class Resolver:
@@ -149,7 +149,7 @@ class Resolver:
         self.origin = self.transition = None
         self.last, self.pk = ZERO, b""
         self.frozen = self.revoked = self.owner_stale = self.wallet_stale = self.contested = False
-        self.intent = self.reset = None
+        self.intent = self.reset = self.payment = None
         self.rejected = 0
 
     def tick(self, now):
@@ -224,19 +224,20 @@ class Resolver:
                 raise Bad
 
         k, c = x["kind"], self.ctx
-        req(x["version"] == 1, E <= k <= RX, x["chainId"] == c["chainId"], x["anchor"] == c["anchor"], x["registry"] == c["identityRegistry"], x["agentId"] == c["agentId"])
-        req(k == FR or own == (k in (E, RN, UW, UF, RO, EI, ET, RR)))
+        req(x["version"] == 1, E <= k <= PA, x["chainId"] == c["chainId"], x["anchor"] == c["anchor"], x["registry"] == c["identityRegistry"], x["agentId"] == c["agentId"])
+        req(k == FR or own == (k in (E, RN, UW, UF, RO, EI, ET, RR, PA)))
         req(x["lineage"] == self.lineage, x["keyVersion"] == self.key_version)
         req(x["owner"] == self.owner, x["wallet"] == self.wallet)
-        req(x["successor"] if k == EI else not (x["successor"] or x["successorWallet"]))
+        req(x["successor"] if k in (EI, PA) else not x["successor"], k == EI or not x["successorWallet"])
         if k not in (RC, RX):
             req(x["prev"] == self.last, x["epoch"] == self.epoch)
-        old_sig = k in (RN, UW, UF, RO, EI, RV, RC, RX) or (k == FR and not own)
+        old_sig = k in (RN, UW, UF, RO, EI, RV, RC, RX, PA) or (k == FR and not own)
         new_sig = k in (E, RO, ET, RR)
         req(len(x["rawPk"]) == (1312 if new_sig or k == EI else 0), len(x["activeSig"]) == 2420 * old_sig, len(x["newSig"]) == 2420 * new_sig)
 
         exp, year = x["expiresAt"], 365 * DAY
-        window = {E: (now, year), RN: (max(now, self.expires), now + year - max(now, self.expires)), ET: (now, year), EI: (now, 30 * DAY), RR: (now + 30 * DAY, year)}.get(k)
+        window = {E: (now, year), RN: (max(now, self.expires), now + year - max(now, self.expires)), ET: (now, year), EI: (now, 30 * DAY), RR: (now + 30 * DAY, year),
+                  PA: (now, min(90 * DAY, self.expires - now))}.get(k)
         req(window[0] < exp <= window[0] + window[1] if window else exp == 0)
 
         # State rules
@@ -246,6 +247,8 @@ class Resolver:
         if k in (RC, RX):
             req(k == RX or not self.revoked, q, x["target"] == (q or {}).get("id"))
             req(not self.owner_stale if k == RC else not q["contested"])
+        elif k == PA:
+            req(not self.revoked, clean, not self.frozen, x["target"] == (self.payment["id"] if self.payment else ZERO))
         elif k == ET:
             req(not self.revoked, i, i and i["step"] == 3, i and now < i["deadline"], i and x["target"] == i["id"], i and x["rawPk"] == i["pk"])
         else:
@@ -260,6 +263,9 @@ class Resolver:
             self.signed(x["rawPk"], x, x["newSig"])
 
         # Effects
+        if k == PA:
+            self.payment = dict(id=x["hash"], to=x["successor"], expires=exp, epoch=self.epoch)
+            return
         if k == RR:
             self.reset = dict(id=x["hash"], pk=x["rawPk"], ready=now + 30 * DAY, expires=exp, contested=False)
             return
@@ -347,11 +353,12 @@ def summary(v):
     except Unverifiable as e:
         return {"status": "UNVERIFIABLE", "reason": str(e)}
     h = lambda x: "0x" + x.hex()
-    q, i = r.reset, r.intent
+    q, i, p = r.reset, r.intent, r.payment
     return dict(status=status, owner=r.owner, wallet=r.wallet, lineage=r.lineage, keyVersion=r.key_version, epoch=r.epoch, origin=r.origin, lastTransition=r.transition,
                 last=h(r.last), pk=h(r.pk), expiresAt=r.expires, frozen=r.frozen, revoked=r.revoked, ownerStale=r.owner_stale, walletStale=r.wallet_stale,
                 contested=r.contested, rejected=r.rejected, ownerLane=[r.lanes[True][0], h(r.lanes[True][1])], relayLane=[r.lanes[False][0], h(r.lanes[False][1])],
                 reset=q and [h(q["id"]), q["ready"], q["expires"], q["contested"]], intent=i and [h(i["id"]), i["step"], i["deadline"]],
+                payment=p and [h(p["id"]), p["to"], p["expires"], p["epoch"]],
                 binding="NONE" if not r.lineage or not r.wallet else "BOUND" if status == "ACTIVE" else "INACTIVE")
 
 
@@ -359,13 +366,14 @@ def expected(res):
     if res["status"] == "UNVERIFIABLE":
         return {"status": "UNVERIFIABLE", "reason": res["reason"]}
     s = res["state"]
-    q, i = s["reset"], s["intent"]
+    q, i, p = s["reset"], s["intent"], s["payment"]
     lane = lambda n: [int(s[n]["count"]), s[n]["head"].lower()]
     return dict(status=res["status"], owner=int(s["owner"], 16), wallet=int(s["wallet"], 16), lineage=s["lineage"], keyVersion=s["keyVersion"], epoch=int(s["epoch"]),
                 origin=s["origin"], lastTransition=s["lastTransition"], last=s["last"], pk=s["pk"].lower(), expiresAt=int(s["expiresAt"]), frozen=s["frozen"], revoked=s["revoked"],
                 ownerStale=s["ownerStale"], walletStale=s["walletStale"], contested=s["contested"], rejected=s["rejectedRecords"], ownerLane=lane("ownerLane"),
                 relayLane=lane("relayLane"), reset=q and [q["id"], int(q["readyAt"]), int(q["expiresAt"]), q["contested"]],
-                intent=i and [i["id"], ["SIGNED", "CLEARING", "TRANSFERRED", "READY"].index(i["phase"]), int(i["deadline"])], binding=res["walletBinding"])
+                intent=i and [i["id"], ["SIGNED", "CLEARING", "TRANSFERRED", "READY"].index(i["phase"]), int(i["deadline"])],
+                payment=p and [p["id"], int(p["payTo"], 16), int(p["expiresAt"]), int(p["epoch"])], binding=res["walletBinding"])
 
 
 def main():
