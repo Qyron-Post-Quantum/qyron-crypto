@@ -11,11 +11,12 @@ import { Kind, decodeRecord, laneHead, passportId, statementHash, type PassportR
  * Deterministic Passport credential resolver. Pure: no network, no clock. Anything missing, inconsistent or over a
  * limit gives UNVERIFIABLE, never ACTIVE. Rules and open decisions: docs/PASSPORT_ANCHOR_SPEC.md.
  */
-export const RESOLVER_VERSION = 1;
+export const RESOLVER_VERSION = 2; // 2: PAYMENT
 export const DAY = 86_400n;
 export const RESET_DELAY = 30n * DAY;
 export const MAX_VALIDITY = 365n * DAY;
 export const MAX_INTENT = 30n * DAY;
+export const MAX_PAYMENT = 90n * DAY;
 
 /** Returns false for an invalid signature. Throwing means the verifier is unavailable. */
 export type PqVerify = (pk: Uint8Array, msg: Uint8Array, sig: Uint8Array) => boolean;
@@ -55,6 +56,8 @@ export type State = {
     // SIGNED -> CLEARING (registry cleared the wallet) -> TRANSFERRED -> READY
     phase: 'SIGNED' | 'CLEARING' | 'TRANSFERRED' | 'READY';
   };
+  /** The newest signed payment address, kept when it no longer counts so that an old one cannot return. Read it with paymentOf. */
+  payment: null | { id: Hex; payTo: Address; expiresAt: bigint; epoch: bigint };
   reset: null | { id: Hex; pk: Hex; owner: Address; wallet: Address; readyAt: bigint; expiresAt: bigint; contested: boolean };
 };
 
@@ -93,7 +96,7 @@ const initial = (): State => ({
   ownerLane: { count: 0n, head: zeroHash }, relayLane: { count: 0n, head: zeroHash },
   lineage: 0, keyVersion: 0, epoch: 0n, origin: null, lastTransition: null,
   last: zeroHash, pk: '0x', expiresAt: 0n, frozen: false, revoked: false,
-  ownerStale: false, walletStale: false, contested: false, rejectedRecords: 0, intent: null, reset: null,
+  ownerStale: false, walletStale: false, contested: false, rejectedRecords: 0, intent: null, payment: null, reset: null,
 });
 
 export function resolvePassport(ctx: Context, history: History, opts: ResolveOptions = {}): Resolution {
@@ -158,6 +161,13 @@ export function resolvePassport(ctx: Context, history: History, opts: ResolveOpt
   } catch (err) {
     return { id, status: 'UNVERIFIABLE', reason: err instanceof HistoryError ? err.message : 'INTERNAL_ERROR' };
   }
+}
+
+/** The payment address the current owner and the active key both signed, or null. Any owner, wallet or key change ends it. */
+export function paymentOf(r: Resolution): { payTo: Address; expiresAt: bigint } | null {
+  if (r.status !== 'ACTIVE') return null;
+  const p = r.state.payment;
+  return p && p.epoch === r.state.epoch && r.asOfTimestamp < p.expiresAt ? { payTo: p.payTo, expiresAt: p.expiresAt } : null;
 }
 
 /** Joins the same history read from independent providers. Any difference makes it INCOMPLETE. */
@@ -242,10 +252,10 @@ function onAnchored(ctx: Context, s: State, e: AnchoredEvent, verify: PqVerify):
   return transition(ctx, s, e, r, verify) ? Kind[r.statement.kind]! : null;
 }
 
-const { ENROLL, RENEW, UPDATE_WALLET, UNFREEZE, ROTATE, ENDORSE_INTENT, ENDORSED_TRANSFER, FREEZE, REVOKE, RESET_REQUEST, RESET_CANCEL, RESET_CONTEST } = Kind;
-const OWNER_LANE = new Set([ENROLL, RENEW, UPDATE_WALLET, UNFREEZE, ROTATE, ENDORSE_INTENT, ENDORSED_TRANSFER, RESET_REQUEST]);
+const { ENROLL, RENEW, UPDATE_WALLET, UNFREEZE, ROTATE, ENDORSE_INTENT, ENDORSED_TRANSFER, FREEZE, REVOKE, RESET_REQUEST, RESET_CANCEL, RESET_CONTEST, PAYMENT } = Kind;
+const OWNER_LANE = new Set([ENROLL, RENEW, UPDATE_WALLET, UNFREEZE, ROTATE, ENDORSE_INTENT, ENDORSED_TRANSFER, RESET_REQUEST, PAYMENT]);
 const NEW_SIG = new Set([ENROLL, ROTATE, ENDORSED_TRANSFER, RESET_REQUEST]);
-const ACTIVE_SIG = new Set([RENEW, UPDATE_WALLET, UNFREEZE, ROTATE, ENDORSE_INTENT, REVOKE, RESET_CANCEL, RESET_CONTEST]);
+const ACTIVE_SIG = new Set([RENEW, UPDATE_WALLET, UNFREEZE, ROTATE, ENDORSE_INTENT, REVOKE, RESET_CANCEL, RESET_CONTEST, PAYMENT]);
 
 function transition(ctx: Context, s: State, e: AnchoredEvent, r: PassportRecord, verify: PqVerify): boolean {
   const x = r.statement;
@@ -253,12 +263,13 @@ function transition(ctx: Context, s: State, e: AnchoredEvent, r: PassportRecord,
   const now = e.timestamp;
 
   // Cheap checks first; signatures last.
-  if (x.version !== 1 || k < ENROLL || k > RESET_CONTEST) return false;
+  if (x.version !== 1 || k < ENROLL || k > PAYMENT) return false;
   if (x.chainId !== ctx.chainId || x.agentId !== ctx.agentId) return false;
   if (!same(x.anchor, ctx.anchor) || !same(x.identityRegistry, ctx.identityRegistry)) return false;
   if (k !== FREEZE && OWNER_LANE.has(k) !== e.ownerLane) return false; // FREEZE: owner, or the active key by relay
   if (!same(x.owner, s.owner) || !same(x.agentWallet, s.wallet)) return false;
-  if (k === ENDORSE_INTENT ? isZero(x.successor) : !isZero(x.successor) || !isZero(x.successorWallet)) return false;
+  if (isZero(x.successor) === (k === ENDORSE_INTENT || k === PAYMENT)) return false;
+  if (k !== ENDORSE_INTENT && !isZero(x.successorWallet)) return false;
   if (x.lineage !== s.lineage || x.keyVersion !== s.keyVersion) return false;
   // CANCEL and CONTEST are bound by the exact request id in `target` instead.
   if (k !== RESET_CANCEL && k !== RESET_CONTEST && (!same(x.prev, s.last) || x.epoch !== s.epoch)) return false;
@@ -277,7 +288,8 @@ function transition(ctx: Context, s: State, e: AnchoredEvent, r: PassportRecord,
   if (NEW_SIG.has(k) && !verify(hexToBytes(x.rawPk), msg, hexToBytes(r.newSig))) return false;
 
   switch (k) {
-    // These two leave the credential record chain untouched.
+    // These leave the credential record chain untouched, so resolvers without PAYMENT still agree on everything else.
+    case PAYMENT: s.payment = { id: hash, payTo: x.successor, expiresAt: x.expiresAt, epoch: s.epoch }; return true;
     case RESET_REQUEST:
       s.reset = { id: hash, pk: x.rawPk, owner: s.owner, wallet: s.wallet, readyAt: now + RESET_DELAY, expiresAt: x.expiresAt, contested: false };
       return true;
@@ -315,6 +327,7 @@ function expiryOk(s: State, k: Kind, exp: bigint, now: bigint): boolean {
     case RENEW: return exp > now && exp > s.expiresAt && exp <= now + MAX_VALIDITY;
     case ENROLL: case ENDORSED_TRANSFER: return exp > now && exp <= now + MAX_VALIDITY;
     case ENDORSE_INTENT: return exp > now && exp <= now + MAX_INTENT;
+    case PAYMENT: return exp > now && exp <= now + MAX_PAYMENT && exp <= s.expiresAt;
     case RESET_REQUEST: return exp > now + RESET_DELAY && exp <= now + RESET_DELAY + MAX_VALIDITY;
     default: return exp === 0n;
   }
@@ -330,6 +343,7 @@ function stateOk(s: State, r: PassportRecord, now: bigint): boolean {
   if (x.kind === RESET_CONTEST) return !!s.reset && !s.reset.contested && same(x.target, s.reset.id);
   if (s.revoked) return false;
   switch (x.kind) {
+    case PAYMENT: return !s.ownerStale && !s.walletStale && !s.frozen && same(x.target, s.payment?.id ?? zeroHash);
     case RESET_CANCEL: return !!s.reset && !s.ownerStale && same(x.target, s.reset.id);
     case ENDORSED_TRANSFER: {
       const i = s.intent;

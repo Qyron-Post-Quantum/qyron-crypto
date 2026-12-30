@@ -7,6 +7,7 @@ import { concat, decodeAbiParameters, encodeAbiParameters, keccak256, size, stri
 export enum Kind {
   ENROLL = 1, RENEW, UPDATE_WALLET, UNFREEZE, ROTATE, ENDORSE_INTENT,
   ENDORSED_TRANSFER, FREEZE, REVOKE, RESET_REQUEST, RESET_CANCEL, RESET_CONTEST,
+  PAYMENT, // successor = the address to pay on this chain, target = the previous PAYMENT or zero
 }
 
 export const MAX_RECORD_SIZE = 8192;
@@ -23,14 +24,14 @@ const statementParam = {
     { name: 'agentId', type: 'uint256' },
     { name: 'owner', type: 'address' }, // current registry owner
     { name: 'agentWallet', type: 'address' }, // current registry wallet
-    { name: 'successor', type: 'address' }, // ENDORSE_INTENT only, otherwise zero
+    { name: 'successor', type: 'address' }, // ENDORSE_INTENT and PAYMENT only, otherwise zero
     { name: 'successorWallet', type: 'address' }, // ENDORSE_INTENT only, otherwise zero
     { name: 'prev', type: 'bytes32' },
     { name: 'lineage', type: 'uint32' }, // state before this statement
     { name: 'keyVersion', type: 'uint32' },
     { name: 'epoch', type: 'uint64' },
     { name: 'expiresAt', type: 'uint64' },
-    { name: 'target', type: 'bytes32' }, // reset or intent id
+    { name: 'target', type: 'bytes32' }, // reset, intent or previous payment id
     { name: 'rawPk', type: 'bytes' },
   ],
 } as const;

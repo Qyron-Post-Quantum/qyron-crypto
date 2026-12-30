@@ -3,7 +3,7 @@ import { keccak256, zeroAddress, zeroHash, type Hex } from 'viem';
 import { signMessage, toHex } from '../src/index.js';
 import { encodePqAuthorizationMessage } from '../src/authorization.js';
 import { Kind, decodeRecord, encodeRecord, statementHash, type Statement } from '../src/passport/encoding.js';
-import { DAY, MAX_VALIDITY, RESET_DELAY, reconcileHistories, resolvePassport, sealSnapshot, type ChainEvent, type Resolved } from '../src/passport/resolver.js';
+import { DAY, MAX_PAYMENT, MAX_VALIDITY, RESET_DELAY, paymentOf, reconcileHistories, resolvePassport, sealSnapshot, type ChainEvent, type Resolved } from '../src/passport/resolver.js';
 import { acceptLiveProof, challengeHash, issueChallenge, type Challenge, type LiveProofPolicy } from '../src/passport/challenge.js';
 import { fromHex } from '../src/bytes.js';
 import { ALICE, BOB, CAROL, Sim, W1, W2, a, addr, b, c, ctx, enrolled, recording, resolve, saveVectors } from './passport.sim.js';
@@ -55,7 +55,7 @@ describe('passport enrollment', () => {
     const s = new Sim();
     const exp = { expiresAt: s.t + DAY };
     const bad: Partial<Statement>[] = [
-      { version: 2 }, { kind: 0 as Kind }, { kind: 13 as Kind }, { chainId: 1n }, { anchor: addr(9) }, { identityRegistry: addr(9) }, { agentId: 1n },
+      { version: 2 }, { kind: 0 as Kind }, { kind: Kind.PAYMENT }, { kind: 14 as Kind }, { chainId: 1n }, { anchor: addr(9) }, { identityRegistry: addr(9) }, { agentId: 1n },
       { owner: BOB }, { agentWallet: W2 }, { successor: BOB }, { successorWallet: W2 }, { prev: keccak256('0x01') }, { lineage: 1 }, { keyVersion: 1 }, { epoch: 1n }, { target: keccak256('0x01') },
       { expiresAt: s.t }, { expiresAt: s.t + MAX_VALIDITY + 1n }, { rawPk: '0x' }, { rawPk: `${pk(a)}00` }, { rawPk: `0x${'00'.repeat(1312)}` },
     ];
@@ -565,5 +565,58 @@ describe('passport live proof', () => {
     expect(await reason(p, ch, { sig })).toBe('RESET_LINEAGE');
     expect(await reason(p, ch, { sig, policy: { allowReset: true } })).toBe('CONTESTED');
     expect(await reason(p, ch, { sig, policy: { allowReset: true, allowContested: true } })).toBe('OK');
+  });
+});
+
+describe('passport payment address', () => {
+  const [PAY, EVIL] = [addr(0x7001), addr(0x7666)];
+  it('needs the owner wallet and the active key, and leaves the credential record chain alone', () => {
+    const s = enrolled(), before = s.state;
+    expect(paymentOf(s.ok)).toBeNull();
+    expect(s.pay(EVIL, {}, b)).toBe(false); // a stolen owner wallet without the key
+    expect(s.act(Kind.PAYMENT, { active: a }, { successor: EVIL, expiresAt: s.t + DAY }, false)).toBe(false); // a stolen key without the owner wallet
+    expect(s.pay(PAY)).toBe(true);
+    expect(paymentOf(s.ok)).toEqual({ payTo: PAY, expiresAt: s.t + 90n * DAY });
+    expect(s.state).toMatchObject({ last: before.last, epoch: before.epoch, lastTransition: 'ENROLL', pk: before.pk });
+    expect(s.act(Kind.RENEW, { active: a }, { expiresAt: s.t + 301n * DAY })).toBe(true);
+    expect(paymentOf(s.ok)?.payTo).toBe(PAY);
+  });
+  it('refuses other fields, long lifetimes and agents without a key', () => {
+    expect(new Sim().pay(PAY)).toBe(false);
+    const s = enrolled();
+    for (const over of [{ successor: zeroAddress }, { successorWallet: W2 }, { target: keccak256('0x01') }, { expiresAt: s.t }, { expiresAt: 0n }, { expiresAt: s.t + MAX_PAYMENT + 1n }, { rawPk: pk(a) }, { prev: zeroHash }, { epoch: 0n }, { owner: BOB }, { agentWallet: W2 }, { chainId: 1n }, { agentId: 1n }] as Partial<Statement>[])
+      expect(s.pay(PAY, over), Object.keys(over)[0]).toBe(false);
+    s.wait(299n * DAY);
+    expect(s.pay(PAY, { expiresAt: s.t + 2n * DAY })).toBe(false); // longer than the key itself
+    expect(s.pay(PAY, { expiresAt: s.t + DAY })).toBe(true);
+  });
+  it('a tampered address or a replayed older record does not count', () => {
+    const s = enrolled();
+    const first = s.build(Kind.PAYMENT, { active: a }, { successor: PAY, expiresAt: s.t + 90n * DAY }), d = decodeRecord(first);
+    expect(s.submit(encodeRecord({ ...d, statement: { ...d.statement, successor: EVIL } }), true)).toBe(false);
+    expect(s.submit(first, true)).toBe(true);
+    expect(s.submit(first, true)).toBe(false);
+    expect(s.pay(W2)).toBe(true);
+    expect(s.submit(first, true)).toBe(false); // back to the old address with the old signature
+    expect(paymentOf(s.ok)?.payTo).toBe(W2);
+    expect(s.pay(PAY)).toBe(true); // the owner can return to it with a new signature
+    expect(paymentOf(s.ok)?.payTo).toBe(PAY);
+  });
+  it('ends at expiry and with every owner, wallet, key or status change', () => {
+    const end: Record<string, (s: Sim) => void> = {
+      expiry: (s) => s.wait(90n * DAY), sale: (s) => s.transfer(BOB), 'sale and back': (s) => { s.transfer(BOB); s.transfer(ALICE); }, wallet: (s) => { s.setWallet(W2); s.act(Kind.UPDATE_WALLET, { active: a }); },
+      rotate: (s) => { s.act(Kind.ROTATE, { active: a, next: b }); }, revoke: (s) => { s.act(Kind.REVOKE, { active: a }); }, freeze: (s) => { s.act(Kind.FREEZE, {}); }, unfreeze: (s) => { s.act(Kind.FREEZE, {}); s.act(Kind.UNFREEZE, { active: a }); },
+      'endorsed sale': (s) => { s.endorse(); s.transfer(BOB); s.setWallet(W2); s.accept(); }, reset: (s) => { s.requestReset(); s.wait(RESET_DELAY); },
+    };
+    const after: Record<string, string> = {};
+    for (const [name, act] of Object.entries(end)) {
+      const s = enrolled(); expect(s.pay(PAY)).toBe(true); act(s);
+      expect(paymentOf(s.ok), name).toBeNull(); after[name] = s.ok.status;
+      if (name === 'rotate') { expect(s.pay(W2)).toBe(false); expect(s.pay(W2, {}, b)).toBe(true); expect(paymentOf(s.ok)?.payTo).toBe(W2); }
+    }
+    expect(after).toEqual({ expiry: 'ACTIVE', sale: 'OWNER_CHANGED', 'sale and back': 'OWNER_CHANGED', wallet: 'ACTIVE', rotate: 'ACTIVE', revoke: 'REVOKED', freeze: 'FROZEN', unfreeze: 'ACTIVE', 'endorsed sale': 'ACTIVE', reset: 'ACTIVE' });
+  });
+  it('one second decides at the exact expiry', () => {
+    const s = enrolled(); s.pay(PAY); s.wait(90n * DAY - 1n); expect(paymentOf(s.ok)?.payTo).toBe(PAY); s.wait(1n); expect(paymentOf(s.ok)).toBeNull();
   });
 });

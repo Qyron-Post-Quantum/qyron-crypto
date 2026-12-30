@@ -33,6 +33,8 @@ pnpm passport:verify 28777
 # agent 28777: ACTIVE (PROVIDERS_AGREE, finalized block …)
 ```
 
+If the owner signed a payment address, the script prints it. Compare it with the address you were given. It does not show that the owner is honest, and it blocks no payment.
+
 `UNVERIFIABLE` means the chain could not be read; it says nothing about the agent. Free providers are often busy, so try again or pass two RPC URLs of your own. A credential shows that the current owner registered a key. It does not show which program the agent runs. Rules: `reference/PASSPORT_ANCHOR_SPEC.md` in [`qyron-docs`](https://github.com/Qyron-Post-Quantum/qyron-docs).
 
 `scripts/passport_resolver2.py` is a second resolver in Python that uses OpenSSL (3.5 or later) for signatures:

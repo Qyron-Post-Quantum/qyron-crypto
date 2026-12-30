@@ -103,6 +103,9 @@ export class Sim {
   endorse(over: Partial<Statement> = {}, active = a, next = b) {
     return this.act(Kind.ENDORSE_INTENT, { active, next }, { successor: BOB, successorWallet: W2, expiresAt: this.t + 7n * DAY, ...over });
   }
+  pay(payTo: Address, over: Partial<Statement> = {}, active = a) {
+    return this.act(Kind.PAYMENT, { active }, { successor: payTo, target: this.state.payment?.id ?? zeroHash, expiresAt: this.t + 90n * DAY, ...over });
+  }
   accept(next = b, over: Partial<Statement> = {}) {
     return this.act(Kind.ENDORSED_TRANSFER, { next }, { expiresAt: this.t + 300n * DAY, target: this.state.intent?.id ?? zeroHash, ...over });
   }
